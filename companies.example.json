@@ -1,0 +1,28 @@
+[
+  {
+    "id": "bluezone-habitat",
+    "name": "Bluezone Habitat",
+    "shortCode": "BZH",
+    "subtitle": "Accounts Studio",
+    "logo": "/logos/bluezone.png",
+    "docPrefix": "BZH/ACC/PA/01",
+    "costCentre": "BLUEZONE HABITAT",
+    "defaultRequestedBy": "AMAL",
+    "sheetId": "YOUR_COMPANY_1_GOOGLE_SHEET_ID",
+    "username": "bluezone",
+    "password": "change-me-company-1"
+  },
+  {
+    "id": "company-two",
+    "name": "Alpha Builders",
+    "shortCode": "ALP",
+    "subtitle": "Accounts Studio",
+    "logo": "/logos/alpha.png",
+    "docPrefix": "ALP/ACC/PA/01",
+    "costCentre": "ALPHA BUILDERS",
+    "defaultRequestedBy": "",
+    "sheetId": "YOUR_COMPANY_2_GOOGLE_SHEET_ID",
+    "username": "alpha",
+    "password": "change-me-company-2"
+  }
+]

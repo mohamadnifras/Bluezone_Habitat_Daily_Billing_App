@@ -1,9 +1,38 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 
-const STORAGE_KEY = 'bluezone_habitat_bills_v1';
-const DRAFT_KEY = 'bluezone_habitat_draft_v1';
+const DEFAULT_COMPANY = {
+  id: 'bluezone-habitat',
+  name: 'Bluezone Habitat',
+  shortCode: 'BZH',
+  subtitle: 'Accounts Studio',
+  iconText: 'B',
+  logo: '',
+  docPrefix: 'BZH/ACC/PA/01',
+  costCentre: 'BLUEZONE HABITAT',
+  defaultRequestedBy: 'AMAL',
+  footerText: 'Bluezone Habitat | Internal accounts control document',
+  requiresAuth: false,
+  hasUsername: false,
+  unlocked: true
+};
+
+function getStorageKey(companyId) {
+  return `billing_bills_${companyId || 'default'}_v1`;
+}
+
+function getDraftKey(companyId) {
+  return `billing_draft_${companyId || 'default'}_v1`;
+}
+
+function splitBrandTitle(name) {
+  const words = String(name || 'Company').trim().toUpperCase().split(/\s+/).filter(Boolean);
+  if (words.length <= 1) return [words[0] || 'COMPANY'];
+  if (words.length === 2) return words;
+  const mid = Math.ceil(words.length / 2);
+  return [words.slice(0, mid).join(' '), words.slice(mid).join(' ')];
+}
 
 const units = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
 const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
@@ -76,7 +105,7 @@ function commas(n) {
   return amount(n).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 
-function getInitialDefaults(bills = []) {
+function getInitialDefaults(bills = [], company = DEFAULT_COMPANY) {
   const nums = bills
     .map(b => parseInt(b.form?.requestNumber, 10))
     .filter(x => Number.isFinite(x) && x >= 0 && x <= 9999999);
@@ -86,7 +115,7 @@ function getInitialDefaults(bills = []) {
     requestNumber: nextNum,
     requestDate: today(),
     paymentDate: today(),
-    requestedBy: 'AMAL',
+    requestedBy: company?.defaultRequestedBy ?? '',
     workArea: '',
     urgency: 'Normal',
     taxAmount: '0',
@@ -105,12 +134,12 @@ function getInitialDefaults(bills = []) {
   };
 }
 
-function sanitizeForm(raw = {}) {
+function sanitizeForm(raw = {}, defaultRequestedBy = '') {
   return {
     requestNumber: String(raw.requestNumber ?? ''),
     requestDate: String(raw.requestDate ?? today()),
     paymentDate: String(raw.paymentDate ?? today()),
-    requestedBy: String(raw.requestedBy ?? 'AMAL'),
+    requestedBy: String(raw.requestedBy ?? defaultRequestedBy),
     workArea: String(raw.workArea ?? ''),
     urgency: String(raw.urgency ?? 'Normal'),
     taxAmount: String(raw.taxAmount ?? '0'),
@@ -130,10 +159,25 @@ function sanitizeForm(raw = {}) {
 }
 
 export default function DailyBillingApp() {
+  const [companies, setCompanies] = useState([DEFAULT_COMPANY]);
+  const [activeCompanyId, setActiveCompanyId] = useState(DEFAULT_COMPANY.id);
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authLoaded, setAuthLoaded] = useState(false);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+
+  const activeCompany = useMemo(() => {
+    return companies.find(c => c.id === activeCompanyId) || companies[0] || DEFAULT_COMPANY;
+  }, [companies, activeCompanyId]);
+
   const [view, setView] = useState('create'); // 'create' | 'history'
   const [bills, setBills] = useState([]);
   const [currentId, setCurrentId] = useState(null);
-  const [form, setForm] = useState(() => sanitizeForm(getInitialDefaults()));
+  const [form, setForm] = useState(() => sanitizeForm(getInitialDefaults([], DEFAULT_COMPANY), DEFAULT_COMPANY.defaultRequestedBy));
   const [items, setItems] = useState([]);
 
   // Composer item form state
@@ -176,24 +220,33 @@ export default function DailyBillingApp() {
     return String(Math.max(0, ...nums) + 1);
   };
 
-  // Draft loaded flag to prevent premature overwrite on initial mount
+  // Draft loaded flag to prevent premature overwrite on initial mount or company switch
   const isDraftReadyRef = useRef(false);
 
-  // Load draft and fetch bills from Database API on mount
-  useEffect(() => {
+  const loadCompanyWorkspace = useCallback(async (companyObj) => {
+    if (!companyObj) return;
+    isDraftReadyRef.current = false;
+    setEditingItemIndex(-1);
+    setSearchHistory('');
+    setView('create');
+
+    const draftKey = getDraftKey(companyObj.id);
+    const storageKey = getStorageKey(companyObj.id);
+    const defReqBy = companyObj.defaultRequestedBy ?? '';
     let hasDraft = false;
 
-    // 1. Restore active draft synchronously on mount FIRST
     try {
-      const draft = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+      let rawDraft = localStorage.getItem(draftKey);
+      if (!rawDraft && companyObj.id === 'bluezone-habitat') {
+        rawDraft = localStorage.getItem('bluezone_habitat_draft_v1');
+      }
+      const draft = JSON.parse(rawDraft || 'null');
       if (draft && typeof draft === 'object' && draft.form && Array.isArray(draft.items)) {
         if (draft.items.length > 0 || draft.currentId || (draft.form.requestNumber && draft.form.requestNumber !== '1')) {
           setCurrentId(draft.currentId || null);
-          setForm(sanitizeForm(draft.form));
+          setForm(sanitizeForm(draft.form, defReqBy));
           setItems(draft.items);
-          if (draft.form.requestDate) {
-            setComposerDate(draft.form.requestDate);
-          }
+          setComposerDate(draft.form.requestDate || today());
           hasDraft = true;
         }
       }
@@ -201,64 +254,236 @@ export default function DailyBillingApp() {
       // ignore
     }
 
-    // 2. Fetch bills from Database API (Google Sheets / local Excel)
-    const fetchBills = async () => {
-      try {
-        const res = await fetch('/api/bills');
-        const data = await res.json();
-        if (data.success && Array.isArray(data.bills)) {
-          setBills(data.bills);
-          // If no active draft was restored, load the latest bill from Google Sheets so screen is never blank!
-          if (!hasDraft && data.bills.length > 0) {
-            const latest = data.bills[0];
-            setCurrentId(latest.id);
-            setForm(sanitizeForm(latest.form));
-            setItems(latest.items || []);
-            hasDraft = true;
-          } else if (!hasDraft) {
-            setForm(prev => sanitizeForm({
-              ...prev,
-              requestNumber: getNextNumber(data.bills)
-            }));
-          }
+    if (!hasDraft) {
+      setCurrentId(null);
+      setItems([]);
+      setForm(sanitizeForm(getInitialDefaults([], companyObj), defReqBy));
+      setComposerDate(today());
+    }
+
+    try {
+      const res = await fetch(`/api/bills?companyId=${encodeURIComponent(companyObj.id)}`);
+      if (res.status === 401) {
+        setBills([]);
+        setCurrentUser(null);
+        setNeedsLogin(true);
+        return;
+      }
+      if (res.status === 403) {
+        const errData = await res.json().catch(() => ({}));
+        setBills([]);
+        showToast(errData.error || 'Access denied for this company.');
+        return;
+      }
+      const data = await res.json();
+      if (data.success && Array.isArray(data.bills)) {
+        setBills(data.bills);
+        if (!hasDraft && data.bills.length > 0) {
+          const latest = data.bills[0];
+          setCurrentId(latest.id);
+          setForm(sanitizeForm(latest.form, defReqBy));
+          setItems(latest.items || []);
+        } else if (!hasDraft) {
+          setForm(sanitizeForm(getInitialDefaults(data.bills, companyObj), defReqBy));
         }
-      } catch (err) {
-        console.warn('Database fetch fallback to localStorage:', err);
-        try {
-          const local = localStorage.getItem(STORAGE_KEY);
-          if (local) {
-            const parsed = JSON.parse(local);
-            if (Array.isArray(parsed)) {
-              setBills(parsed);
-              if (!hasDraft && parsed.length > 0) {
-                const latest = parsed[0];
-                setCurrentId(latest.id);
-                setForm(sanitizeForm(latest.form));
-                setItems(latest.items || []);
-              }
+      }
+    } catch (err) {
+      console.warn('Database fetch fallback to localStorage:', err);
+      try {
+        let local = localStorage.getItem(storageKey);
+        if (!local && companyObj.id === 'bluezone-habitat') {
+          local = localStorage.getItem('bluezone_habitat_bills_v1');
+        }
+        if (local) {
+          const parsed = JSON.parse(local);
+          if (Array.isArray(parsed)) {
+            setBills(parsed);
+            if (!hasDraft && parsed.length > 0) {
+              const latest = parsed[0];
+              setCurrentId(latest.id);
+              setForm(sanitizeForm(latest.form, defReqBy));
+              setItems(latest.items || []);
             }
           }
-        } catch {
-          // ignore
+        } else {
+          setBills([]);
         }
-      } finally {
-        // Mark draft as ready so subsequent changes will safely persist
-        isDraftReadyRef.current = true;
+      } catch {
+        setBills([]);
+      }
+    } finally {
+      isDraftReadyRef.current = true;
+    }
+  }, []);
+
+  // Load company list & session state on mount
+  useEffect(() => {
+    let cancelled = false;
+    const init = async () => {
+      try {
+        const res = await fetch('/api/auth');
+        const data = await res.json();
+        if (cancelled) return;
+
+        if (data.success) {
+          setAuthEnabled(Boolean(data.authEnabled));
+          setCurrentUser(data.user || null);
+
+          if (data.authEnabled && !data.authenticated) {
+            setCompanies([]);
+            setNeedsLogin(true);
+            setAuthLoaded(true);
+            return;
+          }
+
+          if (Array.isArray(data.companies) && data.companies.length > 0) {
+            setCompanies(data.companies);
+            const savedChoice = (() => {
+              try { return localStorage.getItem('billing_active_company_id'); } catch { return null; }
+            })();
+            const preferred = data.companies.find(c => c.id === savedChoice)
+              || data.companies.find(c => c.id === data.activeCompanyId)
+              || data.companies[0];
+
+            setActiveCompanyId(preferred.id);
+            setNeedsLogin(false);
+            setAuthLoaded(true);
+            await loadCompanyWorkspace(preferred);
+            return;
+          }
+
+          setCompanies([]);
+          setNeedsLogin(false);
+          setAuthLoaded(true);
+          return;
+        }
+      } catch (err) {
+        console.warn('Auth bootstrap failed, using default company:', err);
+      }
+
+      if (!cancelled) {
+        setAuthLoaded(true);
+        await loadCompanyWorkspace(DEFAULT_COMPANY);
       }
     };
 
-    fetchBills();
-  }, []);
+    init();
+    return () => { cancelled = true; };
+  }, [loadCompanyWorkspace]);
+
+  // Update browser tab title dynamically when active company changes
+  useEffect(() => {
+    if (activeCompany?.name) {
+      document.title = `${activeCompany.name} | Daily Accounts`;
+    }
+  }, [activeCompany]);
 
   // Sync draft to local storage on user changes (only after initial load is ready)
   useEffect(() => {
-    if (!isDraftReadyRef.current) return;
+    if (!isDraftReadyRef.current || !activeCompany?.id || needsLogin) return;
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify({ currentId, form, items }));
+      localStorage.setItem(getDraftKey(activeCompany.id), JSON.stringify({ currentId, form, items }));
     } catch {
       // ignore
     }
-  }, [currentId, form, items]);
+  }, [currentId, form, items, activeCompany?.id, needsLogin]);
+
+  const handleSelectCompany = async (nextId) => {
+    const target = companies.find(c => c.id === nextId);
+    if (!target) return;
+
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ companyId: target.id })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        if (res.status === 401) {
+          setNeedsLogin(true);
+        }
+        showToast(data.error || 'Cannot switch to selected company.');
+        return;
+      }
+
+      if (Array.isArray(data.companies)) {
+        setCompanies(data.companies);
+      }
+      setActiveCompanyId(target.id);
+      try { localStorage.setItem('billing_active_company_id', target.id); } catch {}
+      await loadCompanyWorkspace(target);
+      showToast(`Switched to ${target.name}`);
+    } catch (err) {
+      showToast('Failed to switch company: ' + (err.message || 'Error'));
+    }
+  };
+
+  const handleCompanyLogin = async (e) => {
+    e.preventDefault();
+    if (isLoggingIn) return;
+    setIsLoggingIn(true);
+    setLoginError('');
+
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: loginUsername.trim(),
+          password: loginPassword
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setLoginError(data.error || 'Invalid credentials');
+        return;
+      }
+
+      setCurrentUser(data.user || null);
+      setAuthEnabled(Boolean(data.authEnabled));
+      setNeedsLogin(false);
+      setLoginPassword('');
+      setLoginUsername('');
+
+      const nextList = Array.isArray(data.companies) ? data.companies : [];
+      setCompanies(nextList);
+
+      const target = nextList.find(c => c.id === data.activeCompanyId) || nextList[0];
+      if (target) {
+        setActiveCompanyId(target.id);
+        try { localStorage.setItem('billing_active_company_id', target.id); } catch {}
+        await loadCompanyWorkspace(target);
+        showToast(`Signed in as ${data.user?.displayName || data.user?.username} (${target.name})`);
+      } else if (data.user?.role === 'super_admin') {
+        showToast('Signed in as Super Admin. Open Super Admin to create a company.');
+      }
+    } catch (err) {
+      setLoginError(err.message || 'Sign in failed');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      const res = await fetch(`/api/auth?companyId=${encodeURIComponent(activeCompany.id)}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json();
+      if (data.success) {
+        setCurrentUser(null);
+        setCompanies([]);
+        setBills([]);
+        setItems([]);
+        setCurrentId(null);
+        setNeedsLogin(Boolean(data.authEnabled));
+        showToast('Signed out.');
+      }
+    } catch {
+      showToast('Failed to sign out.');
+    }
+  };
 
   // Totals calculations
   const itemsSubtotal = useMemo(() => {
@@ -439,14 +664,14 @@ export default function DailyBillingApp() {
     if (items.length && !window.confirm('Start a new bill? Your current unsaved changes will be replaced. You can save this bill first.')) {
       return;
     }
-    const newDefaults = getInitialDefaults(bills);
+    const newDefaults = getInitialDefaults(bills, activeCompany);
     setCurrentId(null);
     setItems([]);
     setForm(newDefaults);
     resetComposer();
     setView('create');
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify({ currentId: null, form: newDefaults, items: [] }));
+      localStorage.setItem(getDraftKey(activeCompany.id), JSON.stringify({ currentId: null, form: newDefaults, items: [] }));
     } catch {
       // ignore
     }
@@ -502,15 +727,20 @@ export default function DailyBillingApp() {
       billId = null;
     }
     if (!billId) {
-      billId = `bzh-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      const prefix = (activeCompany.shortCode || 'bill').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bill';
+      billId = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     }
 
     const billPayload = {
+      companyId: activeCompany.id,
       id: billId,
       form: { ...form, requestNumber: reqNum },
       items: JSON.parse(JSON.stringify(currentItems)),
       updatedAt: new Date().toISOString()
     };
+
+    const prevBills = bills;
+    const prevCurrentId = currentId;
 
     // Optimistically update local state immediately so UI updates with ZERO delay!
     setCurrentId(billId);
@@ -525,7 +755,7 @@ export default function DailyBillingApp() {
     });
 
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify({ currentId: billId, form: { ...form, requestNumber: reqNum }, items: currentItems }));
+      localStorage.setItem(getDraftKey(activeCompany.id), JSON.stringify({ currentId: billId, form: { ...form, requestNumber: reqNum }, items: currentItems }));
     } catch {
       // ignore
     }
@@ -534,25 +764,31 @@ export default function DailyBillingApp() {
     showToast('Saving bill to Google Sheets...');
 
     try {
-      const res = await fetch('/api/bills', {
+      const res = await fetch(`/api/bills?companyId=${encodeURIComponent(activeCompany.id)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(billPayload)
       });
       const data = await res.json();
-      if (data.success && data.bill) {
+      if (res.ok && data.success && data.bill) {
         setCurrentId(data.bill.id);
         setForm(prev => ({ ...prev, requestNumber: reqNum }));
         if (Array.isArray(data.bills)) {
           setBills(data.bills);
           try {
-            localStorage.setItem(DRAFT_KEY, JSON.stringify({ currentId: data.bill.id, form: { ...form, requestNumber: reqNum }, items: currentItems }));
+            localStorage.setItem(getDraftKey(activeCompany.id), JSON.stringify({ currentId: data.bill.id, form: { ...form, requestNumber: reqNum }, items: currentItems }));
           } catch {
             // ignore
           }
         }
         showToast('✓ Saved directly to Google Sheet!');
       } else {
+        setBills(prevBills);
+        setCurrentId(prevCurrentId);
+        if (res.status === 401) {
+          setCurrentUser(null);
+          setNeedsLogin(true);
+        }
         throw new Error(data.error || 'Failed to save');
       }
     } catch (err) {
@@ -568,13 +804,13 @@ export default function DailyBillingApp() {
     if (!b) return;
     setCurrentId(b.id);
     const clonedItems = JSON.parse(JSON.stringify(b.items || []));
-    const cleanForm = sanitizeForm(b.form);
+    const cleanForm = sanitizeForm(b.form, activeCompany.defaultRequestedBy ?? '');
     setItems(clonedItems);
     setForm(cleanForm);
     resetComposer();
     setView('create');
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify({ currentId: b.id, form: cleanForm, items: clonedItems }));
+      localStorage.setItem(getDraftKey(activeCompany.id), JSON.stringify({ currentId: b.id, form: cleanForm, items: clonedItems }));
     } catch {
       // ignore
     }
@@ -592,12 +828,12 @@ export default function DailyBillingApp() {
       requestNumber: getNextNumber(),
       requestDate: today(),
       paymentDate: today()
-    });
+    }, activeCompany.defaultRequestedBy ?? '');
     setForm(duplicatedForm);
     resetComposer();
     setView('create');
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify({ currentId: null, form: duplicatedForm, items: clonedItems }));
+      localStorage.setItem(getDraftKey(activeCompany.id), JSON.stringify({ currentId: null, form: duplicatedForm, items: clonedItems }));
     } catch {
       // ignore
     }
@@ -613,36 +849,47 @@ export default function DailyBillingApp() {
 
     try {
       showToast('Deleting bill from Google Sheet...');
-      const res = await fetch(`/api/bills?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const res = await fetch(`/api/bills?id=${encodeURIComponent(id)}&companyId=${encodeURIComponent(activeCompany.id)}`, { method: 'DELETE' });
       const data = await res.json();
-      if (data.success && Array.isArray(data.bills)) {
+      if (!res.ok || !data.success) {
+        if (res.status === 401) {
+          setCurrentUser(null);
+          setNeedsLogin(true);
+        }
+        showToast('❌ ' + (data.error || 'Delete failed'));
+        return;
+      }
+
+      if (Array.isArray(data.bills)) {
         setBills(data.bills);
       } else {
         setBills(prev => prev.filter(x => x.id !== id));
       }
       showToast('✓ Bill deleted from Google Sheet.');
+
+      if (currentId === id) {
+        setCurrentId(null);
+        setItems([]);
+        const def = getInitialDefaults(bills.filter(x => x.id !== id), activeCompany);
+        setForm(def);
+        try {
+          localStorage.setItem(getDraftKey(activeCompany.id), JSON.stringify({ currentId: null, form: def, items: [] }));
+        } catch {
+          // ignore
+        }
+      }
     } catch (err) {
       console.error('Delete API error:', err);
       showToast('❌ Delete failed: ' + (err.message || 'Error'));
-    }
-
-    if (currentId === id) {
-      setCurrentId(null);
-      setItems([]);
-      const def = getInitialDefaults(bills.filter(x => x.id !== id));
-      setForm(def);
-      try {
-        localStorage.setItem(DRAFT_KEY, JSON.stringify({ currentId: null, form: def, items: [] }));
-      } catch {
-        // ignore
-      }
     }
   };
 
   const handleExportBackup = () => {
     const pack = {
-      application: 'Bluezone Habitat Daily Accounts',
-      version: 1,
+      application: `${activeCompany.name} Daily Accounts`,
+      companyId: activeCompany.id,
+      companyName: activeCompany.name,
+      version: 2,
       exportedAt: new Date().toISOString(),
       bills,
       activeDraft: { currentId, form, items }
@@ -650,8 +897,9 @@ export default function DailyBillingApp() {
     const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
+    const safeSlug = activeCompany.name.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'Company';
     a.href = url;
-    a.download = `Bluezone-Habitat-Backup-${today()}.json`;
+    a.download = `${safeSlug}-Backup-${today()}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -667,39 +915,42 @@ export default function DailyBillingApp() {
       const text = await file.text();
       const data = JSON.parse(text);
 
-      if (!data || data.application !== 'Bluezone Habitat Daily Accounts' || !Array.isArray(data.bills)) {
-        throw new Error('Not a valid Bluezone billing backup.');
+      const isValidApp = data && (
+        data.companyId === activeCompany.id ||
+        data.application === `${activeCompany.name} Daily Accounts` ||
+        data.application === 'Bluezone Habitat Daily Accounts'
+      );
+      if (!isValidApp || !Array.isArray(data.bills)) {
+        throw new Error(`Not a valid ${activeCompany.name} billing backup.`);
       }
 
-      if (!window.confirm(`Import ${data.bills.length} saved bills? Bills with matching IDs will be replaced. Other saved bills will be kept.`)) {
+      if (!window.confirm(`Import ${data.bills.length} saved bills into ${activeCompany.name}? Bills with matching IDs will be replaced. Other saved bills will be kept.`)) {
         return;
       }
 
-      // Sync with server API
-      try {
-        await fetch('/api/backup', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ bills: data.bills })
-        });
-      } catch (err) {
-        console.error('Server backup import error:', err);
+      // Sync with server API first; abort if unauthorized or company mismatch
+      const res = await fetch(`/api/backup?companyId=${encodeURIComponent(activeCompany.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          companyId: activeCompany.id,
+          sourceCompanyId: data.companyId || '',
+          bills: data.bills
+        })
+      });
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok || !resData.success) {
+        throw new Error(resData.error || 'Server rejected backup import.');
       }
 
-      const map = new Map(bills.map(b => [b.id, b]));
-      data.bills.forEach(b => {
-        if (b && b.id && b.form && Array.isArray(b.items)) {
-          map.set(b.id, b);
-        }
-      });
-      const merged = Array.from(map.values());
-      setBills(merged);
+      const syncedBills = Array.isArray(resData.bills) ? resData.bills : bills;
+      setBills(syncedBills);
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        localStorage.setItem(getStorageKey(activeCompany.id), JSON.stringify(syncedBills));
       } catch {
         // ignore
       }
-      showToast(`${data.bills.length} bills imported and synchronized with Excel database.`);
+      showToast(`${resData.importedCount ?? data.bills.length} bills imported and synchronized with Google Sheets.`);
     } catch (err) {
       showToast('Import failed: ' + err.message);
     } finally {
@@ -728,16 +979,60 @@ export default function DailyBillingApp() {
     return [form.budgetStatus ? ('Budget: ' + form.budgetStatus) : '', form.remarks].filter(Boolean).join(' | ') || '—';
   }, [form.budgetStatus, form.remarks]);
 
+  const brandTitleLines = useMemo(() => splitBrandTitle(activeCompany?.name), [activeCompany?.name]);
+  const excelExportUrl = `/api/export-excel?companyId=${encodeURIComponent(activeCompany.id)}`;
+
   return (
     <div className="app" suppressHydrationWarning>
       <aside suppressHydrationWarning>
         <div className="brand">
-          <div className="brand-icon">B</div>
+          <div className="brand-icon">
+            {activeCompany.logo ? (
+              <img src={activeCompany.logo} alt={activeCompany.name} className="brand-logo-img" />
+            ) : (
+              activeCompany.iconText
+            )}
+          </div>
           <div>
-            <div className="brand-title">BLUEZONE<br />HABITAT</div>
-            <div className="brand-sub">Accounts Studio</div>
+            <div className="brand-title">
+              {brandTitleLines.map((line, idx) => (
+                <React.Fragment key={idx}>
+                  {idx > 0 && <br />}
+                  {line}
+                </React.Fragment>
+              ))}
+            </div>
+            <div className="brand-sub">{activeCompany.subtitle || 'Accounts Studio'}</div>
           </div>
         </div>
+
+        {(companies.length > 0 || authEnabled) && (
+          <div className="company-switcher">
+            {companies.length > 1 && (
+              <select
+                aria-label="Select company"
+                className="company-select"
+                value={activeCompany.id}
+                onChange={(e) => handleSelectCompany(e.target.value)}
+              >
+                {companies.map(c => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {authEnabled && currentUser && (
+              <div className="company-auth-row">
+                <span>{currentUser.username} ({currentUser.role.replace('_', ' ')})</span>
+                <button type="button" className="company-signout-btn" onClick={handleSignOut}>
+                  Sign out
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="sidebar-nav">
           <div className="nav-label">Workspace</div>
           <button
@@ -754,25 +1049,30 @@ export default function DailyBillingApp() {
             id="navHistory"
             onClick={() => {
               setView('history');
-              fetch('/api/bills')
+              fetch(`/api/bills?companyId=${encodeURIComponent(activeCompany.id)}`)
                 .then(r => r.json())
                 .then(d => {
                   if (d.success && Array.isArray(d.bills)) {
                     setBills(d.bills);
                   }
                 })
-                .catch(() => {});
+                .catch(() => { });
             }}
           >
             <span className="nav-ico">▣</span> Saved bills
           </button>
+          {currentUser?.role === 'super_admin' && (
+            <a className="nav-btn" href="/admin" style={{ textDecoration: 'none' }}>
+              <span className="nav-ico">⚙</span> Super Admin
+            </a>
+          )}
         </div>
         <div className="sidebar-footer">
           <span className="secure">● Google Sheet Connected</span>
           <p>Bills are securely saved directly to your Google Sheet in real-time. Export backups regularly.</p>
           <div className="sidebar-backup-col">
             <a
-              href="/api/export-excel"
+              href={excelExportUrl}
               className="btn small btn-excel"
               title="Download Microsoft Excel Workbook (.xlsx)"
             >
@@ -810,7 +1110,7 @@ export default function DailyBillingApp() {
             <h1 id="pageTitle">{view === 'history' ? 'Saved approval sheets' : 'Daily accounts approval'}</h1>
             <p className="subheading" id="pageSub">
               {view === 'history'
-                ? 'All your Google Sheet synchronized Bluezone Habitat payment requests.'
+                ? `All your Google Sheet synchronized ${activeCompany.name} payment requests.`
                 : 'Enter expenses one by one, generate a clean A4 approval sheet.'}
             </p>
           </div>
@@ -1291,13 +1591,18 @@ export default function DailyBillingApp() {
                 <article
                   id="printView"
                   className="doc"
-                  aria-label="Printable Bluezone Habitat accounts approval sheet"
+                  aria-label={`Printable ${activeCompany.name} accounts approval sheet`}
                 >
                   <div className="doc-content">
                     <div className="doc-header">
-                      <div className="doc-brand">BLUEZONE HABITAT</div>
+                      <div className="doc-brand-wrap">
+                        {activeCompany.logo && (
+                          <img src={activeCompany.logo} alt={activeCompany.name} className="doc-logo-img" />
+                        )}
+                        <div className="doc-brand">{activeCompany.name.toUpperCase()}</div>
+                      </div>
                       <small>
-                        Document No.: BZH/ACC/PA/01<br />
+                        Document No.: {activeCompany.docPrefix}<br />
                         Revision: 01 | Page 1
                       </small>
                     </div>
@@ -1318,7 +1623,7 @@ export default function DailyBillingApp() {
                       </div>
                       <div className="doc-info-cell">
                         <div className="d-label">Cost centre / project</div>
-                        <div className="d-value">BLUEZONE HABITAT</div>
+                        <div className="d-value">{activeCompany.costCentre}</div>
                       </div>
                       <div className="doc-info-cell">
                         <div className="d-label">Requested by</div>
@@ -1450,7 +1755,7 @@ export default function DailyBillingApp() {
                     </div>
 
                     <div className="doc-footer">
-                      <span>Bluezone Habitat | Internal accounts control document</span>
+                      <span>{activeCompany.footerText}</span>
                       <span id="pFooterRef">
                         {form.requestNumber ? `Approval request #${form.requestNumber}` : 'Daily approval'}
                       </span>
@@ -1459,16 +1764,21 @@ export default function DailyBillingApp() {
                 </article>
               </div>
 
-              {/* DEDICATED PRINT-ONLY PAGINATED A4 CONTAINER (Matches Bluezone Official A4 PDF) */}
+              {/* DEDICATED PRINT-ONLY PAGINATED A4 CONTAINER */}
               <div className="print-pages-container" aria-hidden="true">
                 {printPages.map((page, pIdx) => (
                   <article key={pIdx} className="print-page doc">
                     <div className="doc-content">
                       <div className="print-page-header">
                         <div className="doc-header">
-                          <div className="doc-brand">BLUEZONE HABITAT</div>
+                          <div className="doc-brand-wrap">
+                            {activeCompany.logo && (
+                              <img src={activeCompany.logo} alt={activeCompany.name} className="doc-logo-img" />
+                            )}
+                            <div className="doc-brand">{activeCompany.name.toUpperCase()}</div>
+                          </div>
                           <small>
-                            Document No.: BZH/ACC/PA/01<br />
+                            Document No.: {activeCompany.docPrefix}<br />
                             Revision: 01 | Page {pIdx + 1}
                           </small>
                         </div>
@@ -1489,7 +1799,7 @@ export default function DailyBillingApp() {
                           </div>
                           <div className="doc-info-cell">
                             <div className="d-label">Cost centre / project</div>
-                            <div className="d-value">BLUEZONE HABITAT</div>
+                            <div className="d-value">{activeCompany.costCentre}</div>
                           </div>
                           <div className="doc-info-cell">
                             <div className="d-label">Requested by</div>
@@ -1631,7 +1941,7 @@ export default function DailyBillingApp() {
                         </div>
 
                         <div className="doc-footer">
-                          <span>Bluezone Habitat | Internal accounts control document</span>
+                          <span>{activeCompany.footerText}</span>
                           <span>
                             {form.requestNumber ? `Approval request #${form.requestNumber}` : 'Daily approval'}
                           </span>
@@ -1722,7 +2032,7 @@ export default function DailyBillingApp() {
 
                 {filteredBills.length === 0 && (
                   <div id="historyEmpty" className="nohistory">
-                    No bills found. Create and save your first Bluezone approval sheet.
+                    No bills found. Create and save your first {activeCompany.name} approval sheet.
                   </div>
                 )}
               </div>
@@ -1741,7 +2051,7 @@ export default function DailyBillingApp() {
                 ⇧ Import JSON backup
               </button>
               <a
-                href="/api/export-excel"
+                href={excelExportUrl}
                 className="btn primary"
               >
                 ⇩ Export Excel (.xlsx)
@@ -1750,6 +2060,55 @@ export default function DailyBillingApp() {
           </section>
         </div>
       </main>
+
+      {/* Sign-In Gate (shown when auth is enabled and user is not signed in) */}
+      {authLoaded && needsLogin && (
+        <div className="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+          <form className="auth-card" onSubmit={handleCompanyLogin}>
+            <div className="auth-card-head">
+              <div className="brand-icon">A</div>
+              <div>
+                <h2 className="auth-card-title" id="authTitle">Accounts Studio Sign In</h2>
+                <p className="auth-card-sub">Sign in with your company or Super Admin account</p>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: '12px' }}>
+              <label htmlFor="authUsername">Username</label>
+              <input
+                id="authUsername"
+                type="text"
+                autoComplete="username"
+                placeholder="Enter username"
+                required
+                value={loginUsername}
+                onChange={(e) => setLoginUsername(e.target.value)}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="authPassword">Password</label>
+              <input
+                id="authPassword"
+                type="password"
+                autoComplete="current-password"
+                placeholder="Enter password"
+                required
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+              />
+            </div>
+
+            {loginError && <div className="auth-error">{loginError}</div>}
+
+            <div className="auth-actions">
+              <button type="submit" className="btn primary" disabled={isLoggingIn}>
+                {isLoggingIn ? 'Signing in...' : 'Sign in'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Toast notification */}
       <div id="toast" className={`toast ${toastShow ? 'show' : ''}`} role="status" aria-live="polite">

@@ -1,8 +1,8 @@
 import './globals.css';
 
 export const metadata = {
-  title: 'Bluezone Habitat | Daily Accounts',
-  description: 'Bluezone Habitat Daily Accounts Approval and Expense Tracking Studio',
+  title: 'Daily Accounts | Multi-Company Billing',
+  description: 'Multi-Company Daily Accounts Approval and Expense Tracking Studio',
 };
 
 export const viewport = {

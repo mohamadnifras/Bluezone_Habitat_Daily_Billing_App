@@ -22,6 +22,9 @@ dist/
 *.key
 credentials*.json
 service-account*.json
+companies.json
+data/
+data/
 
 # Debug logs
 npm-debug.log*
